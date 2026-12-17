@@ -12,7 +12,6 @@ end)
 local RunService = game:GetService("RunService")
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
-local HttpService = game:GetService("HttpService")
 local Camera = workspace.CurrentCamera
 local PlayersFolder = workspace:WaitForChild("Players")
 local LocalPlayer = Players.LocalPlayer
@@ -61,6 +60,14 @@ local FOV_CIRCLE_ENABLED = true
 
 local MENU_KEY = Enum.KeyCode.RightShift
 local menuKeyConnection = nil
+
+-- ========== Gun Mods State ==========
+local GUNMODS = {
+    NoSpread = false,
+    NoRecoil = false,
+    NoFeelStep = false,
+    NoAdsWeight = false,
+}
 
 -- ========== Player ESP Logic ==========
 local Data = {}
@@ -600,18 +607,36 @@ local function getClosestTarget(origin)
     return closestPos
 end
 
-local okHook, hookErr = pcall(function()
-    local sb = require(LocalPlayer:WaitForChild("PlayerScripts")
-        :WaitForChild("Client")
-        :WaitForChild("Systems")
-        :WaitForChild("GunSystem")
-        :WaitForChild("WeaponViewmodelController")
-        :WaitForChild("WeaponShotBuilder"))
+-- ========== Gun System Modules ==========
+local GunSystem = LocalPlayer:WaitForChild("PlayerScripts")
+    :WaitForChild("Client")
+    :WaitForChild("Systems")
+    :WaitForChild("GunSystem")
 
-    local aimDir
+local WVC = GunSystem:WaitForChild("WeaponViewmodelController")
+
+local function safeRequire(parent, name)
+    if not parent then return nil end
+    local m = parent:FindFirstChild(name)
+    if not m or not m:IsA("ModuleScript") then return nil end
+    local ok, res = pcall(require, m)
+    if ok then return res end
+    return nil
+end
+
+local WeaponShotBuilder = safeRequire(WVC, "WeaponShotBuilder")
+local WeaponFeel = safeRequire(WVC, "WeaponFeel")
+local ThirdPersonCamera = safeRequire(GunSystem, "ThirdPersonCamera")
+
+-- ========== Silent Aim + No Spread Hooks ==========
+local aimDir = nil
+local okHook, hookErr = pcall(function()
+    if not WeaponShotBuilder then
+        error("WeaponShotBuilder module not found")
+    end
 
     local origResolve
-    origResolve = hookfunction(sb.ResolveBaseDirection, function(data, ...)
+    origResolve = hookfunction(WeaponShotBuilder.ResolveBaseDirection, function(data, ...)
         aimDir = nil
         if SM_ENABLED and type(data) == "table" then
             local origin = data.shotOrigin or data.serverShotOrigin
@@ -629,16 +654,67 @@ local okHook, hookErr = pcall(function()
     end)
 
     local origSpread
-    origSpread = hookfunction(sb.GetSpreadDirection, function(dir, stats, ...)
+    origSpread = hookfunction(WeaponShotBuilder.GetSpreadDirection, function(dir, stats, ...)
         if aimDir and typeof(dir) == "Vector3" then
             return aimDir
+        end
+        if GUNMODS.NoSpread and typeof(dir) == "Vector3" then
+            return dir.Unit
         end
         return origSpread(dir, stats, ...)
     end)
 end)
 
 if not okHook then
-    warn("[SilentAim] hook failed:", hookErr)
+    warn("[Hooks] silent aim hook failed:", hookErr)
+end
+
+-- ========== Gun Mod Hooks (previous working setup) ==========
+local okGunHooks, gunHookErr = pcall(function()
+    if WeaponFeel then
+        if type(WeaponFeel.FovPunch) == "function" then
+            local orig = WeaponFeel.FovPunch
+            WeaponFeel.FovPunch = function(...)
+                if GUNMODS.NoRecoil then return end
+                return orig(...)
+            end
+        end
+        if type(WeaponFeel.Reset) == "function" then
+            local orig = WeaponFeel.Reset
+            WeaponFeel.Reset = function(...)
+                if GUNMODS.NoRecoil then return end
+                return orig(...)
+            end
+        end
+        if type(WeaponFeel.Step) == "function" then
+            local orig = WeaponFeel.Step
+            WeaponFeel.Step = function(self, dt, ...)
+                if GUNMODS.NoFeelStep then return end
+                return orig(self, dt, ...)
+            end
+        end
+        if type(WeaponFeel.AdsWeight) == "function" then
+            local orig = WeaponFeel.AdsWeight
+            WeaponFeel.AdsWeight = function(...)
+                if GUNMODS.NoAdsWeight then return 0 end
+                return orig(...)
+            end
+        end
+    end
+
+    if ThirdPersonCamera then
+        if type(ThirdPersonCamera.SetWeaponSpreadState) == "function" then
+            local orig = ThirdPersonCamera.SetWeaponSpreadState
+            ThirdPersonCamera.SetWeaponSpreadState = function(self, ...)
+                if GUNMODS.NoSpread then return end
+                return orig(self, ...)
+            end
+        end
+    end
+end)
+
+if not okGunHooks then
+    warn("[GunMods] hook failed:", gunHookErr)
 end
 
 -- ========== FOV Circle Drawing ==========
@@ -722,40 +798,38 @@ local Window = Slate:CreateWindow({
     Icon = "shield"
 })
 
-local Controls = {}
-
 -- 1) Silent Aim tab
 local AimTab = Window:CreateTab({ Name = "Silent Aim", Icon = "target" })
 local AimSection = AimTab:CreateSection({ Name = "Silent Aim" })
 
-Controls.SM_ENABLED = AimSection:Toggle({
+AimSection:Toggle({
     Name = "Enable Silent Aim",
     Default = true,
     Callback = function(Value) SM_ENABLED = Value; refreshStats() end
 })
 
-Controls.FOV = AimSection:Slider({
+AimSection:Slider({
     Name = "FOV",
     Default = 85,
     Min = 10,
     Max = 1000,
     Decimals = 0,
-    Callback = function(Value) FOV = Value; refreshStats() end
+    Callback = function(Value) FOV = Value end
 })
 
-Controls.TARGET_PLAYERS = AimSection:Toggle({
+AimSection:Toggle({
     Name = "Target Players",
     Default = true,
     Callback = function(Value) TARGET_PLAYERS = Value end
 })
 
-Controls.TARGET_ZOMBIES = AimSection:Toggle({
+AimSection:Toggle({
     Name = "Target Zombies",
     Default = true,
     Callback = function(Value) TARGET_ZOMBIES = Value end
 })
 
-Controls.REQUIRE_VISIBLE = AimSection:Toggle({
+AimSection:Toggle({
     Name = "Require Visible",
     Default = true,
     Callback = function(Value) REQUIRE_VISIBLE = Value end
@@ -763,13 +837,13 @@ Controls.REQUIRE_VISIBLE = AimSection:Toggle({
 
 local FOVSection = AimTab:CreateSection({ Name = "FOV Circle" })
 
-Controls.FOV_CIRCLE_ENABLED = FOVSection:Toggle({
+FOVSection:Toggle({
     Name = "Show FOV Circle",
     Default = true,
     Callback = function(Value) FOV_CIRCLE_ENABLED = Value end
 })
 
-Controls.COLOR_FOVCircle = FOVSection:Colorpicker({
+FOVSection:Colorpicker({
     Name = "FOV Circle Color",
     Default = COLORS.FOVCircle,
     Callback = function(Color)
@@ -778,7 +852,7 @@ Controls.COLOR_FOVCircle = FOVSection:Colorpicker({
     end
 })
 
-Controls.COLOR_FOVLabel = FOVSection:Colorpicker({
+FOVSection:Colorpicker({
     Name = "FOV Label Color",
     Default = COLORS.FOVLabel,
     Callback = function(Color)
@@ -792,7 +866,7 @@ local ESPTab = Window:CreateTab({ Name = "ESP", Icon = "eye" })
 
 local PlayerESPSection = ESPTab:CreateSection({ Name = "Player ESP" })
 
-Controls.ESPEnabled = PlayerESPSection:Toggle({
+PlayerESPSection:Toggle({
     Name = "Enable ESP",
     Default = false,
     Callback = function(Value)
@@ -804,27 +878,27 @@ Controls.ESPEnabled = PlayerESPSection:Toggle({
     end
 })
 
-Controls.SHOW_NAME = PlayerESPSection:Toggle({
+PlayerESPSection:Toggle({
     Name = "Show Name", Default = true,
     Callback = function(Value) SHOW_NAME = Value end
 })
 
-Controls.SHOW_HEALTH = PlayerESPSection:Toggle({
+PlayerESPSection:Toggle({
     Name = "Show Health", Default = true,
     Callback = function(Value) SHOW_HEALTH = Value end
 })
 
-Controls.SHOW_DISTANCE = PlayerESPSection:Toggle({
+PlayerESPSection:Toggle({
     Name = "Show Distance", Default = true,
     Callback = function(Value) SHOW_DISTANCE = Value end
 })
 
-Controls.SHOW_WEAPON = PlayerESPSection:Toggle({
+PlayerESPSection:Toggle({
     Name = "Show Weapon", Default = true,
     Callback = function(Value) SHOW_WEAPON = Value end
 })
 
-Controls.MAX_DISTANCE = PlayerESPSection:Slider({
+PlayerESPSection:Slider({
     Name = "Max Distance",
     Default = 2000, Min = 100, Max = 2000, Decimals = 0,
     Callback = function(Value) MAX_DISTANCE = Value end
@@ -832,7 +906,7 @@ Controls.MAX_DISTANCE = PlayerESPSection:Slider({
 
 local ZombieESPSection = ESPTab:CreateSection({ Name = "Zombie ESP" })
 
-Controls.ZOMBIE_ESP_ENABLED = ZombieESPSection:Toggle({
+ZombieESPSection:Toggle({
     Name = "Enable Zombie ESP",
     Default = false,
     Callback = function(Value)
@@ -844,7 +918,7 @@ Controls.ZOMBIE_ESP_ENABLED = ZombieESPSection:Toggle({
     end
 })
 
-Controls.ZOMBIE_MAX_DISTANCE = ZombieESPSection:Slider({
+ZombieESPSection:Slider({
     Name = "Zombie Max Distance",
     Default = 2000, Min = 100, Max = 2000, Decimals = 0,
     Callback = function(Value) ZOMBIE_MAX_DISTANCE = Value end
@@ -852,7 +926,7 @@ Controls.ZOMBIE_MAX_DISTANCE = ZombieESPSection:Slider({
 
 local CorpseESPSection = ESPTab:CreateSection({ Name = "Corpse ESP" })
 
-Controls.CORPSE_ESP_ENABLED = CorpseESPSection:Toggle({
+CorpseESPSection:Toggle({
     Name = "Enable Corpse ESP",
     Default = false,
     Callback = function(Value)
@@ -864,7 +938,7 @@ Controls.CORPSE_ESP_ENABLED = CorpseESPSection:Toggle({
     end
 })
 
-Controls.CORPSE_MAX_DISTANCE = CorpseESPSection:Slider({
+CorpseESPSection:Slider({
     Name = "Max Distance",
     Default = 2000, Min = 100, Max = 2000, Decimals = 0,
     Callback = function(Value) CORPSE_MAX_DISTANCE = Value end
@@ -872,7 +946,7 @@ Controls.CORPSE_MAX_DISTANCE = CorpseESPSection:Slider({
 
 local VehicleESPSection = ESPTab:CreateSection({ Name = "Vehicle ESP" })
 
-Controls.VEHICLE_ESP_ENABLED = VehicleESPSection:Toggle({
+VehicleESPSection:Toggle({
     Name = "Enable Vehicle ESP",
     Default = false,
     Callback = function(Value)
@@ -884,53 +958,92 @@ Controls.VEHICLE_ESP_ENABLED = VehicleESPSection:Toggle({
     end
 })
 
-Controls.VEHICLE_MAX_DISTANCE = VehicleESPSection:Slider({
+VehicleESPSection:Slider({
     Name = "Vehicle Max Distance",
     Default = 2000, Min = 100, Max = 2000, Decimals = 0,
     Callback = function(Value) VEHICLE_MAX_DISTANCE = Value end
 })
 
--- 3) Colors section inside ESP tab
 local ColorsSection = ESPTab:CreateSection({ Name = "Colors" })
 
-Controls.COLOR_Box = ColorsSection:Colorpicker({
+ColorsSection:Colorpicker({
     Name = "Player Box", Default = COLORS.Box,
     Callback = function(Color) applyPlayerColor("Box", Color) end
 })
 
-Controls.COLOR_Name = ColorsSection:Colorpicker({
+ColorsSection:Colorpicker({
     Name = "Player Name", Default = COLORS.Name,
     Callback = function(Color) applyPlayerColor("Name", Color) end
 })
 
-Controls.COLOR_Health = ColorsSection:Colorpicker({
+ColorsSection:Colorpicker({
     Name = "Player Health", Default = COLORS.Health,
     Callback = function(Color) applyPlayerColor("Health", Color) end
 })
 
-Controls.COLOR_Weapon = ColorsSection:Colorpicker({
+ColorsSection:Colorpicker({
     Name = "Player Weapon", Default = COLORS.Weapon,
     Callback = function(Color) applyPlayerColor("Weapon", Color) end
 })
 
-Controls.COLOR_Distance = ColorsSection:Colorpicker({
+ColorsSection:Colorpicker({
     Name = "Distance", Default = COLORS.Distance,
     Callback = function(Color) applyDistanceColor(Color) end
 })
 
-Controls.COLOR_Zombie = ColorsSection:Colorpicker({
+ColorsSection:Colorpicker({
     Name = "Zombie", Default = COLORS.Zombie,
     Callback = function(Color) applyZombieColor(Color) end
 })
 
-Controls.COLOR_Corpse = ColorsSection:Colorpicker({
+ColorsSection:Colorpicker({
     Name = "Corpse", Default = COLORS.Corpse,
     Callback = function(Color) applyCorpseColor(Color) end
 })
 
-Controls.COLOR_Vehicle = ColorsSection:Colorpicker({
+ColorsSection:Colorpicker({
     Name = "Vehicle", Default = COLORS.Vehicle,
     Callback = function(Color) applyVehicleColor(Color) end
+})
+
+-- 3) Gun Mods tab
+local GunModsTab = Window:CreateTab({ Name = "Gun Mods", Icon = "sword" })
+local GunModsSection = GunModsTab:CreateSection({ Name = "Gun Mods" })
+
+GunModsSection:Toggle({
+    Name = "No Recoil",
+    Default = false,
+    Callback = function(Value)
+        GUNMODS.NoRecoil = Value
+        refreshStats()
+    end
+})
+
+GunModsSection:Toggle({
+    Name = "No Camera Bob (Feel Step)",
+    Default = false,
+    Callback = function(Value)
+        GUNMODS.NoFeelStep = Value
+        refreshStats()
+    end
+})
+
+GunModsSection:Toggle({
+    Name = "No ADS Weight",
+    Default = false,
+    Callback = function(Value)
+        GUNMODS.NoAdsWeight = Value
+        refreshStats()
+    end
+})
+
+GunModsSection:Toggle({
+    Name = "No Spread",
+    Default = false,
+    Callback = function(Value)
+        GUNMODS.NoSpread = Value
+        refreshStats()
+    end
 })
 
 -- 4) Settings tab
@@ -940,7 +1053,7 @@ local InfoSection = SettingsTab:CreateSection({ Name = "Info" })
 
 InfoSection:Paragraph({
     Name = "About",
-    Text = "Infected Lands v5x - Silent Aim, ESP (Player / Zombie / Corpse / Vehicle), and color customization."
+    Text = "Infected Lands v5x - Silent Aim, ESP (Player / Zombie / Corpse / Vehicle), Gun Mods, and color customization."
 })
 
 local StatsStat = InfoSection:Stat({
@@ -955,6 +1068,9 @@ function refreshStats()
     if ZOMBIE_ESP_ENABLED then table.insert(active, "Zombie ESP") end
     if CORPSE_ESP_ENABLED then table.insert(active, "Corpse ESP") end
     if VEHICLE_ESP_ENABLED then table.insert(active, "Vehicle ESP") end
+    local gm = {}
+    for k, v in pairs(GUNMODS) do if v then table.insert(gm, k) end end
+    if #gm > 0 then table.insert(active, "Mods: " .. table.concat(gm, ",")) end
     local label = #active > 0 and table.concat(active, ", ") or "Idle"
     pcall(function() StatsStat:Set(label) end)
 end
@@ -998,250 +1114,19 @@ MenuSection:Keybind({
     end
 })
 
--- ========== Presets ==========
-local PRESET_FOLDER = "SlatePresets"
-local memoryPresets = {}
-
-local function hasFS()
-    return type(writefile) == "function" and type(readfile) == "function"
-end
-
-local function presetPath(name)
-    return PRESET_FOLDER .. "/" .. name .. ".json"
-end
-
-local function ensureFolder()
-    if not hasFS() then return false end
-    if type(isfolder) == "function" and type(makefolder) == "function" then
-        if not isfolder(PRESET_FOLDER) then
-            pcall(makefolder, PRESET_FOLDER)
-        end
-        return true
-    end
-    return true
-end
-
-local function encodeColor(c)
-    return { math.round(c.R * 255), math.round(c.G * 255), math.round(c.B * 255) }
-end
-
-local function decodeColor(t)
-    if type(t) ~= "table" then return Color3.fromRGB(255, 255, 255) end
-    return Color3.fromRGB(t[1] or 255, t[2] or 255, t[3] or 255)
-end
-
-local function collectPreset()
-    local data = {
-        SM_ENABLED = SM_ENABLED,
-        FOV = FOV,
-        TARGET_PLAYERS = TARGET_PLAYERS,
-        TARGET_ZOMBIES = TARGET_ZOMBIES,
-        REQUIRE_VISIBLE = REQUIRE_VISIBLE,
-        FOV_CIRCLE_ENABLED = FOV_CIRCLE_ENABLED,
-        ESPEnabled = ESPEnabled,
-        SHOW_NAME = SHOW_NAME,
-        SHOW_HEALTH = SHOW_HEALTH,
-        SHOW_DISTANCE = SHOW_DISTANCE,
-        SHOW_WEAPON = SHOW_WEAPON,
-        MAX_DISTANCE = MAX_DISTANCE,
-        ZOMBIE_ESP_ENABLED = ZOMBIE_ESP_ENABLED,
-        ZOMBIE_MAX_DISTANCE = ZOMBIE_MAX_DISTANCE,
-        CORPSE_ESP_ENABLED = CORPSE_ESP_ENABLED,
-        CORPSE_MAX_DISTANCE = CORPSE_MAX_DISTANCE,
-        VEHICLE_ESP_ENABLED = VEHICLE_ESP_ENABLED,
-        VEHICLE_MAX_DISTANCE = VEHICLE_MAX_DISTANCE,
-        COLORS = {},
-    }
-    for k, v in pairs(COLORS) do
-        data.COLORS[k] = encodeColor(v)
-    end
-    return data
-end
-
-local function trySet(control, value)
-    if not control then return end
-    pcall(function()
-        if type(control.Set) == "function" then
-            control:Set(value)
-        elseif type(control.SetValue) == "function" then
-            control:SetValue(value)
-        end
-    end)
-end
-
-local function applyPreset(data)
-    if type(data) ~= "table" then return false end
-
-    SM_ENABLED = data.SM_ENABLED == true
-    FOV = tonumber(data.FOV) or FOV
-    TARGET_PLAYERS = data.TARGET_PLAYERS ~= false
-    TARGET_ZOMBIES = data.TARGET_ZOMBIES ~= false
-    REQUIRE_VISIBLE = data.REQUIRE_VISIBLE ~= false
-    FOV_CIRCLE_ENABLED = data.FOV_CIRCLE_ENABLED ~= false
-
-    SHOW_NAME = data.SHOW_NAME ~= false
-    SHOW_HEALTH = data.SHOW_HEALTH ~= false
-    SHOW_DISTANCE = data.SHOW_DISTANCE ~= false
-    SHOW_WEAPON = data.SHOW_WEAPON ~= false
-    MAX_DISTANCE = tonumber(data.MAX_DISTANCE) or MAX_DISTANCE
-    ZOMBIE_MAX_DISTANCE = tonumber(data.ZOMBIE_MAX_DISTANCE) or ZOMBIE_MAX_DISTANCE
-    CORPSE_MAX_DISTANCE = tonumber(data.CORPSE_MAX_DISTANCE) or CORPSE_MAX_DISTANCE
-    VEHICLE_MAX_DISTANCE = tonumber(data.VEHICLE_MAX_DISTANCE) or VEHICLE_MAX_DISTANCE
-
-    if type(data.COLORS) == "table" then
-        for k, v in pairs(data.COLORS) do
-            if COLORS[k] ~= nil then
-                COLORS[k] = decodeColor(v)
-            end
-        end
-    end
-
-    -- apply live visuals
-    applyPlayerColor("Box", COLORS.Box)
-    applyPlayerColor("Name", COLORS.Name)
-    applyPlayerColor("Health", COLORS.Health)
-    applyPlayerColor("Weapon", COLORS.Weapon)
-    applyDistanceColor(COLORS.Distance)
-    applyZombieColor(COLORS.Zombie)
-    applyCorpseColor(COLORS.Corpse)
-    applyVehicleColor(COLORS.Vehicle)
-    applyFOVColors()
-
-    -- sync controls
-    trySet(Controls.SM_ENABLED, SM_ENABLED)
-    trySet(Controls.FOV, FOV)
-    trySet(Controls.TARGET_PLAYERS, TARGET_PLAYERS)
-    trySet(Controls.TARGET_ZOMBIES, TARGET_ZOMBIES)
-    trySet(Controls.REQUIRE_VISIBLE, REQUIRE_VISIBLE)
-    trySet(Controls.FOV_CIRCLE_ENABLED, FOV_CIRCLE_ENABLED)
-    trySet(Controls.SHOW_NAME, SHOW_NAME)
-    trySet(Controls.SHOW_HEALTH, SHOW_HEALTH)
-    trySet(Controls.SHOW_DISTANCE, SHOW_DISTANCE)
-    trySet(Controls.SHOW_WEAPON, SHOW_WEAPON)
-    trySet(Controls.MAX_DISTANCE, MAX_DISTANCE)
-    trySet(Controls.ZOMBIE_MAX_DISTANCE, ZOMBIE_MAX_DISTANCE)
-    trySet(Controls.CORPSE_MAX_DISTANCE, CORPSE_MAX_DISTANCE)
-    trySet(Controls.VEHICLE_MAX_DISTANCE, VEHICLE_MAX_DISTANCE)
-
-    -- ESP enable toggles: call callbacks' logic via direct state + start/hide
-    ESPEnabled = data.ESPEnabled == true
-    if ESPEnabled then startESP() else for _, d in pairs(Data) do hideAll(d) end end
-    trySet(Controls.ESPEnabled, ESPEnabled)
-
-    ZOMBIE_ESP_ENABLED = data.ZOMBIE_ESP_ENABLED == true
-    if ZOMBIE_ESP_ENABLED then startZombieESP() else for _, d in pairs(ZombieData) do hideZombie(d) end end
-    trySet(Controls.ZOMBIE_ESP_ENABLED, ZOMBIE_ESP_ENABLED)
-
-    CORPSE_ESP_ENABLED = data.CORPSE_ESP_ENABLED == true
-    if CORPSE_ESP_ENABLED then startCorpseESP() else for _, d in pairs(CorpseData) do hideCorpse(d) end end
-    trySet(Controls.CORPSE_ESP_ENABLED, CORPSE_ESP_ENABLED)
-
-    VEHICLE_ESP_ENABLED = data.VEHICLE_ESP_ENABLED == true
-    if VEHICLE_ESP_ENABLED then startVehicleESP() else for _, d in pairs(VehicleData) do hideVehicle(d) end end
-    trySet(Controls.VEHICLE_ESP_ENABLED, VEHICLE_ESP_ENABLED)
-
-    refreshStats()
-    return true
-end
-
-local function savePreset(name)
-    name = tostring(name or ""):gsub("[^%w_%-]", "_")
-    if name == "" then return false end
-    local payload = HttpService:JSONEncode(collectPreset())
-    if ensureFolder() and hasFS() then
-        local ok = pcall(writefile, presetPath(name), payload)
-        if ok then return true end
-    end
-    memoryPresets[name] = payload
-    return true
-end
-
-local function loadPreset(name)
-    name = tostring(name or ""):gsub("[^%w_%-]", "_")
-    if name == "" then return false end
-    local raw
-    if ensureFolder() and hasFS() and type(isfile) == "function" then
-        if isfile(presetPath(name)) then
-            local ok, contents = pcall(readfile, presetPath(name))
-            if ok then raw = contents end
-        end
-    end
-    if not raw then raw = memoryPresets[name] end
-    if not raw then return false end
-    local ok, decoded = pcall(function()
-        return HttpService:JSONDecode(raw)
-    end)
-    if not ok or type(decoded) ~= "table" then return false end
-    return applyPreset(decoded)
-end
-
-local function deletePreset(name)
-    name = tostring(name or ""):gsub("[^%w_%-]", "_")
-    if name == "" then return false end
-    memoryPresets[name] = nil
-    if ensureFolder() and hasFS() and type(delfile) == "function" then
-        pcall(delfile, presetPath(name))
-    end
-    return true
-end
-
-local PresetSection = SettingsTab:CreateSection({ Name = "Presets" })
-
-local presetName = "default"
-
-PresetSection:Input({
-    Name = "Preset Name",
-    Placeholder = "default",
-    Default = "default",
-    Callback = function(Value)
-        presetName = Value ~= "" and Value or "default"
-    end
-})
-
-PresetSection:Button({
-    Name = "Save Preset",
-    Callback = function()
-        local ok = savePreset(presetName)
-        Slate:Notify({
-            Title = ok and "Saved" or "Failed",
-            Description = ok and ("Saved preset: " .. presetName) or "Could not save preset",
-            Duration = 3,
-            Tone = ok and "Success" or "Error",
-        })
-    end
-})
-
-PresetSection:Button({
-    Name = "Load Preset",
-    Callback = function()
-        local ok = loadPreset(presetName)
-        Slate:Notify({
-            Title = ok and "Loaded" or "Failed",
-            Description = ok and ("Loaded preset: " .. presetName) or "Preset not found",
-            Duration = 3,
-            Tone = ok and "Success" or "Error",
-        })
-    end
-})
-
-PresetSection:Button({
-    Name = "Delete Preset",
-    Callback = function()
-        local ok = deletePreset(presetName)
-        Slate:Notify({
-            Title = ok and "Deleted" or "Failed",
-            Description = ok and ("Deleted preset: " .. presetName) or "Could not delete preset",
-            Duration = 3,
-            Tone = ok and "Success" or "Error",
-        })
-    end
-})
-
 refreshStats()
 
 Slate:Notify({
     Title = "Infected Lands",
     Description = "Loaded.",
     Duration = 3,
+    Tone = "Success"
+})
+
+wait(2)
+Slate:Notify({
+    Title = "Infected Lands - Update",
+    Description = "Added Gunmods section may be a little buggy but still works",
+    Duration = 8,
     Tone = "Success"
 })
